@@ -1,0 +1,124 @@
+name: 'Github Release'
+
+inputs:
+  release_version:
+    description: 'Version being published, has to be in x.y.z format'
+    required: true
+  attach_dist:
+    description: 'Whether a compressed dist folder should be attached to the release'
+    required: false
+    default: 'false'
+  dist_folder:
+    description: 'Dist folder to use for publishing. Ignored if attach_dist input is not set to `true`'
+    required: false
+    default: 'dist'
+  files:
+    description: 'Extra files to attach to the release, one path per line'
+    required: false
+    default: ''
+  rescan_satis:
+    description: 'Whether to rescan Satis repo after publishing'
+    required: false
+    default: 'false'
+  satis_base_url:
+    description: 'Satis base URL without leading slash'
+    required: false
+    default: 'https://satis.unqs.ca'
+  satis_rebuild_token:
+    description: 'Token to use for Satis rebuild endpoint'
+    required: false
+    default: ''
+
+env:
+  FILES: ''
+
+runs:
+  using: "composite"
+  steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+      with:
+        # Full history, because the changelog below is generated from the log between two tags
+        fetch-depth: 0
+        # None of the file contents that history is made of, though - `update-changelog` reads
+        # commit messages and tag names and nothing else. Git fetches a blob if something does
+        # ask for one, so this is a saving rather than a restriction
+        filter: blob:none
+
+    - name: Create dist
+      if: ${{ inputs.attach_dist == 'true' }}
+      shell: bash
+      run: |
+        zip -qq -r dist.zip ${{ inputs.dist_folder }}
+        echo "FILES=dist.zip" >> "$GITHUB_ENV"
+
+    - name: Add extra files
+      if: ${{ inputs.files != '' }}
+      shell: bash
+      env:
+        EXTRA_FILES: ${{ inputs.files }}
+      run: |
+        {
+          echo 'FILES<<__FILES_EOF__'
+          [[ -n "$FILES" ]] && echo "$FILES"
+          echo "$EXTRA_FILES"
+          echo '__FILES_EOF__'
+        } >> "$GITHUB_ENV"
+
+    - name: Prep dir for the changelog
+      shell: bash
+      run: mkdir -p _github_ci_changelog
+
+    - name: Generate changelog for the release
+      uses: uniquesca/ci-public/update-changelog@v11
+      with:
+        mode: 'raw'
+        offset: 1
+        working_directory: '_github_ci_changelog'
+        target_version: ${{ inputs.release_version }}
+        use_tags: false
+
+    - name: Shrinking changelog if it's too big
+      shell: bash
+      working-directory: _github_ci_changelog
+      run: |
+        if [ $(wc -c < CHANGELOG.md) -gt 125000 ]; then
+          echo "Github body message has more than 125000 characters, cutting..."
+          head -c 124000 CHANGELOG.md > temp.txt && mv temp.txt CHANGELOG.md
+          echo "..." >> 'CHANGELOG.md'
+        fi
+
+    - name: Debug changelog
+      if: ${{ runner.debug == '1' }}
+      run: cat CHANGELOG.md
+      working-directory: _github_ci_changelog
+      shell: bash
+
+    # The run's own token, and nothing else. The calling job has to grant `contents: write` for it
+    # to publish anything.
+    #
+    # Worth knowing: a release, or a tag, created with `GITHUB_TOKEN` starts no workflow run, so
+    # nothing that waits on a `release:` or a `push: tags` event fires for it. Both tag-triggered
+    # workflows here run off the tag push that got us this far, not off the release below.
+    - uses: softprops/action-gh-release@v3
+      with:
+        token: ${{ github.token }}
+        body_path: '_github_ci_changelog/CHANGELOG.md'
+        tag_name: ${{ inputs.release_version }}
+        prerelease: false
+        name: Release ${{ inputs.release_version }}
+        files: ${{ env.FILES }}
+
+    - name: Trigger Satis reindex for the package
+      if: inputs.rescan_satis == 'true'
+      shell: bash
+      env:
+        SATIS_BASE_URL: ${{ inputs.satis_base_url }}
+        SATIS_REBUILD_TOKEN: ${{ inputs.satis_rebuild_token }}
+        PACKAGE: ${{ github.repository }}
+      run: |
+        curl --fail-with-body -X POST \
+        -H "Authorization: Bearer ${SATIS_REBUILD_TOKEN}" \
+        --get \
+        --data-urlencode "package=${PACKAGE}" \
+        "${SATIS_BASE_URL}/-/rebuild"

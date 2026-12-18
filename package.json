@@ -1,0 +1,9 @@
+{
+  "type": "module",
+  "version": "11.65.0",
+  "license": "UNLICENSED",
+  "private": true,
+  "dependencies": {
+    "@actions/core": "^1.10.0"
+  }
+}
