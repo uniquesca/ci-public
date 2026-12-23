@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Variables and functions here are used by task.sh and by dispatch, which shellcheck cannot see.
-# shellcheck disable=SC2034,SC2329
+# shellcheck disable=SC2034,SC2119,SC2120,SC2329
 # Shared engine behind every project's task.sh. Do not copy it into a project: the project's
 # task.sh downloads a pinned version, defines its own commands and calls run_task.
 # See docs/task-runner.md.
@@ -106,7 +106,8 @@ if has phinx.php phinx.yml phinx.yaml phinx.json; then
   task_phinx()   { app ./vendor/bin/phinx "$@"; }
   task_migrate() { app ./vendor/bin/phinx migrate "$@"; }
 fi
-if has yarn.lock; then
+# Not yarn.lock alone: docker-deploy deletes it before retrying a failed install
+if has yarn.lock || { has package.json && ! has package-lock.json; }; then
   task_yarn() { app yarn "$@"; }
 elif has package-lock.json; then
   task_npm() { app npm "$@"; }
@@ -161,8 +162,9 @@ app_no_tty() {
 }
 
 # Puts MySQL back to its first start: drops every database, then loads what the container has in
-# /docker-entrypoint-initdb.d, with the MySQL image's own code. A project that needs more, such as
-# test users, defines task_reset_db and calls this first.
+# /docker-entrypoint-initdb.d, with the MySQL image's own code, and runs `migrate`, since the dump can
+# be older than the code. A project that needs more, such as test users, defines task_reset_db and
+# calls this first.
 reset_db() {
   if [[ "$1" != --yes ]]; then
     if [[ ! -t 0 ]]; then
@@ -193,6 +195,10 @@ reset_db() {
     docker_process_sql --database=mysql -e "CREATE DATABASE \`$MYSQL_DATABASE\`"
     docker_process_init_files /docker-entrypoint-initdb.d/*
   ' || { echo " ❌  Resetting the database failed, see above" >&2; return 1; }
+  if is_supported migrate; then
+    echo " ⏩  Running migrations"
+    task_migrate || { echo " ❌  The dump is loaded, but the migrations failed" >&2; return 1; }
+  fi
   echo " ✅  The database is reset"
 }
 
